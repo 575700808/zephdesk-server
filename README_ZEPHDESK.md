@@ -1,0 +1,25 @@
+# ZephDesk Server
+
+ZephDesk Server 基于 [RustDesk Server](https://github.com/rustdesk/rustdesk-server) 1.1.16（AGPL-3.0）修改，
+并增加了 **MUST_LOGIN JWT 支持**（配合 ZephDesk Server Pro 的账号体系做登录鉴权）。
+
+> 本项目与 RustDesk 官方无任何关联。部分源码来自 RustDesk 开源项目（AGPL-3.0）。
+
+## 为什么存在
+ZephDesk = 自建的远程桌面解决方案：
+- **ZephDesk**（客户端）：基于 RustDesk 客户端源码，品牌化为 ZephDesk
+- **ZephDesk Server**（本仓库）：hbbs / hbbr 服务端（基于 RustDesk Server 1.1.16）
+- **ZephDesk Server Pro**：自研的 API + Web 控制台（账号、权限、地址簿、审计、策略等）
+
+## 构建
+```bash
+cargo build --release
+```
+生成：hbbs / hbbr / rustdesk-utils
+
+## 改动（相对官方）
+- `src/mustlogin.rs`：MUST_LOGIN JWT 支持（环境变量 `RUSTDESK_API_JWT_KEY`）
+- `src/lib.rs` / `main.rs` / `rendezvous_server.rs`：接入 mustlogin
+
+## 许可
+AGPL-3.0（同 RustDesk 上游）
