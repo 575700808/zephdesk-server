@@ -679,6 +679,26 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
+        // MUST_LOGIN: 要求客户端带登录 token
+        if crate::mustlogin::MUST_LOGIN.load(std::sync::atomic::Ordering::SeqCst) {
+            if ph.token.is_empty() {
+                hbb_common::log::warn!("MUST_LOGIN: no token from {} for peer {}", addr, ph.id);
+                let mut msg_out = RendezvousMessage::new();
+                msg_out.set_punch_hole_response(PunchHoleResponse {
+                    other_failure: String::from("Connection failed, please login!"),
+                    ..Default::default()
+                });
+                return Ok((msg_out, None));
+            } else if !crate::mustlogin::verify_token(&ph.token) {
+                hbb_common::log::warn!("MUST_LOGIN: invalid token from {} for peer {}", addr, ph.id);
+                let mut msg_out = RendezvousMessage::new();
+                msg_out.set_punch_hole_response(PunchHoleResponse {
+                    other_failure: String::from("Token error, please log out and log back in!"),
+                    ..Default::default()
+                });
+                return Ok((msg_out, None));
+            }
+        }
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
             let mut msg_out = RendezvousMessage::new();
