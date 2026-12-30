@@ -1,4 +1,9 @@
 <p align="center">
+  <a href="https://github.com/575700808/zephdesk-server/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"/></a>
+  <img src="https://img.shields.io/badge/hbbs%20%2B%20hbbr-Rust-orange.svg"/>
+</p>
+
+<p align="center">
   <img src="docs/zephdesk-logo.svg" width="96" alt="ZephDesk logo"/>
 </p>
 
