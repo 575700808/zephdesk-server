@@ -545,6 +545,26 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
+                Some(rendezvous_message::Union::OnlineRequest(or)) => {
+                    // webclient (WS) online query: return peers bitmap per 12s heartbeat window
+                    let mut states = BytesMut::zeroed((or.peers.len() + 7) / 8);
+                    for (i, peer_id) in or.peers.iter().enumerate() {
+                        if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                            let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+                            let states_idx = i / 8;
+                            let bit_idx = 7 - i % 8;
+                            if elapsed < REG_TIMEOUT {
+                                states[states_idx] |= 0x01 << bit_idx;
+                            }
+                        }
+                    }
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_online_response(OnlineResponse {
+                        states: states.into(),
+                        ..Default::default()
+                    });
+                    Self::send_to_sink(sink, msg_out).await;
+                }
                 Some(rendezvous_message::Union::RegisterPk(_)) => {
                     let res = register_pk_response::Result::NOT_SUPPORT;
                     let mut msg_out = RendezvousMessage::new();
@@ -630,6 +650,12 @@ impl RendezvousServer {
             p.set_nat_type(t);
         }
         msg_out.set_punch_hole_response(p);
+        // TCP/WS 客户端（webclient 等）：punch 响应走已注册的 TCP/WS sink，
+        // 否则 UDP 直发到 TCP 客户端地址会永远丢失
+        if self.tcp_punch.lock().await.contains_key(&try_into_v4(addr_a)) {
+            self.send_to_tcp(msg_out, addr_a).await;
+            return Ok(());
+        }
         if let Some(socket) = socket {
             socket.send(&msg_out, addr_a).await?;
         } else {
@@ -662,6 +688,10 @@ impl RendezvousServer {
         };
         p.set_is_local(true);
         msg_out.set_punch_hole_response(p);
+        if self.tcp_punch.lock().await.contains_key(&try_into_v4(addr_a)) {
+            self.send_to_tcp(msg_out, addr_a).await;
+            return Ok(());
+        }
         if let Some(socket) = socket {
             socket.send(&msg_out, addr_a).await?;
         } else {
