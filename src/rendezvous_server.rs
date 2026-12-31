@@ -31,7 +31,8 @@ use hbb_common::{
     AddrMangle, ResultType,
 };
 use ipnetwork::Ipv4Network;
-use sodiumoxide::crypto::sign;
+use hbb_common::tcp::Encrypt;
+use sodiumoxide::crypto::{box_, secretbox, sign};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -49,11 +50,88 @@ enum Data {
 
 const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
+type DynTcpSink = SplitSink<Framed<hbb_common::tcp::DynTcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
     TcpStream(TcpStreamSink),
+    /// 加密 TCP 写半（SecureTcp 协商成功后启用；发送前用 send 方向 Encrypt 加密）
+    TcpEnc(DynTcpSink, Option<Encrypt>),
     Ws(WsSink),
 }
+/// 服务器端密钥协商：生成 X25519 临时密钥，用 ed25519 服务器私钥签名。
+/// 返回 (待发消息, 服务器临时公钥, 服务器临时私钥)。
+fn make_server_key_exchange(
+    sk: &sign::SecretKey,
+) -> (RendezvousMessage, Vec<u8>, Vec<u8>) {
+    let (pk, secret) = box_::gen_keypair();
+    let epk = pk.0.to_vec();
+    let esk = secret.0.to_vec();
+    let signed = sign::sign(&epk, sk);
+    let version = hbb_common::tcp::kx_version_for(hbb_common::tcp::KX_VERSION_LATEST);
+    let mut msg = RendezvousMessage::new();
+    msg.set_key_exchange(hbb_common::rendezvous_proto::KeyExchange {
+        keys: vec![signed.into()],
+        version,
+        ..Default::default()
+    });
+    (msg, epk, esk)
+}
+
+/// 处理客户端协商回复：解出会话密钥，构造双向 Encrypt。
+/// 客户端 keys = [X25519 公钥(32B), 零 nonce box 密封的会话密钥]。
+fn finish_key_exchange(
+    ex: &hbb_common::rendezvous_proto::KeyExchange,
+    state: Option<(Vec<u8>, Vec<u8>)>,
+) -> ResultType<(Encrypt, Encrypt)> {
+    let (epk, esk) = state.ok_or_else(|| hbb_common::anyhow::anyhow!("key exchange state missing"))?;
+    if ex.keys.len() != 2 {
+        bail!("key exchange reply must carry two keys");
+    }
+    let client_pk: [u8; box_::PUBLICKEYBYTES] = ex.keys[0]
+        .as_ref()
+        .try_into()
+        .map_err(|_| hbb_common::anyhow::anyhow!("client public key length"))?;
+    if client_pk == [0u8; box_::PUBLICKEYBYTES] {
+        bail!("empty client public key");
+    }
+    let esk: [u8; box_::SECRETKEYBYTES] = esk
+        .as_slice()
+        .try_into()
+        .map_err(|_| hbb_common::anyhow::anyhow!("server ephemeral key length"))?;
+    let nonce = box_::Nonce([0u8; box_::NONCEBYTES]);
+    let key_bytes = box_::open(&ex.keys[1], &nonce, &box_::PublicKey(client_pk), &box_::SecretKey(esk))
+        .map_err(|_| hbb_common::anyhow::anyhow!("failed to unseal session key"))?;
+    let key_bytes: [u8; secretbox::KEYBYTES] = key_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| hbb_common::anyhow::anyhow!("session key length"))?;
+    let key = secretbox::Key(key_bytes);
+    let epk_arr: [u8; box_::PUBLICKEYBYTES] = epk
+        .as_slice()
+        .try_into()
+        .map_err(|_| hbb_common::anyhow::anyhow!("server ephemeral public key length"))?;
+    let t = hbb_common::tcp::KxTranscript {
+        initiator_pk: &client_pk,
+        responder_pk: &epk_arr,
+        advertised: hbb_common::tcp::KX_VERSION_LATEST,
+        picked: ex.version,
+    };
+    match ex.version {
+        0 => {
+            let send = Encrypt::new(key.clone());
+            let recv = Encrypt::new(key);
+            Ok((send, recv))
+        }
+        1 => {
+            // 服务器是 responder（sealed key 的接收方）；两份 Encrypt 各自只走一个方向
+            let send = Encrypt::new_split(key.clone(), false, &t)?;
+            let recv = Encrypt::new_split(key, false, &t)?;
+            Ok((send, recv))
+        }
+        v => bail!("unsupported key exchange version {}", v),
+    }
+}
+
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
@@ -876,6 +954,14 @@ impl RendezvousServer {
                     Sink::TcpStream(s) => {
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
+                    Sink::TcpEnc(s, e) => {
+                        let out = if let Some(enc) = e.as_mut() {
+                            Bytes::from(enc.enc(&bytes))
+                        } else {
+                            Bytes::from(bytes)
+                        };
+                        allow_err!(s.send(out).await);
+                    }
                     Sink::Ws(ws) => {
                         allow_err!(ws.send(tungstenite::Message::Binary(bytes)).await);
                     }
@@ -1227,9 +1313,54 @@ impl RendezvousServer {
                 }
             }
         } else {
-            let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            // SecureTcp：连入先发密钥协商（1.5.5 登录态客户端要求；老客户端忽略未知消息走明文）
+            let fs = hbb_common::tcp::FramedStream::from(stream, addr);
+            let (mut a, mut b) = fs.0.split();
+            // 握手发起（明文）：X25519 临时密钥 + 服务器 ed25519 签名
+            let mut kx_state = None;
+            if let Some(sk) = self.inner.sk.as_ref() {
+                let (msg, epk, esk) = make_server_key_exchange(sk);
+                if let Ok(bytes) = msg.write_to_bytes() {
+                    if a.send(Bytes::from(bytes)).await.is_ok() {
+                        kx_state = Some((epk, esk));
+                    }
+                }
+            }
+            sink = Some(Sink::TcpEnc(a, None));
+            let mut dec: Option<Encrypt> = None;
+            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                // 1) 协商回复（明文帧，仅协商完成前到达）
+                if kx_state.is_some() {
+                    if let Ok(m) = RendezvousMessage::parse_from_bytes(&bytes) {
+                        if let Some(rendezvous_message::Union::KeyExchange(ref ex)) = m.union {
+                            let state = kx_state.take();
+                            match finish_key_exchange(ex, state) {
+                                Ok((send_enc, recv_enc)) => {
+                                    log::info!(
+                                        "Connection secured with {:?} (kx v{})",
+                                        addr,
+                                        ex.version
+                                    );
+                                    dec = Some(recv_enc);
+                                    if let Some(Sink::TcpEnc(_, e)) = sink.as_mut() {
+                                        *e = Some(send_enc);
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn!("Key exchange failed with {:?}: {}", addr, err);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // 2) 协商后：解密
+                if let Some(enc) = dec.as_mut() {
+                    if let Err(err) = enc.dec(&mut bytes) {
+                        log::warn!("Decryption error from {:?}: {}", addr, err);
+                        break;
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }
@@ -1251,7 +1382,7 @@ impl RendezvousServer {
                 Some(peer) => {
                     let pk = peer.read().await.pk.clone();
                     sign::sign(
-                        &hbb_common::message_proto::IdPk {
+                        &hbb_common::rendezvous_proto::IdPk {
                             id,
                             pk,
                             ..Default::default()
