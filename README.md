@@ -10,6 +10,12 @@
 > **本仓库是 [ZephDesk](https://github.com/575700808/zephdesk) 系列的一部分**（ZephDesk Server）。
 > 基于 RustDesk Server 1.1.16（AGPL-3.0）修改，增加了 MUST_LOGIN JWT 支持。
 > 详见 [README_ZEPHDESK.md](README_ZEPHDESK.md)。
+
+## 增强（2027-01）
+
+- **SecureTcp KX v1**：连接握手加密（X25519 + ed25519 签名 + 方向分离密钥）；官方 RustDesk 1.5.5 客户端走 v0 自动兼容
+- **ACL punch 强制**：打洞前查 API 权限（`/api/peer_access`），无权限拒绝；fail-open 设计
+- 与 ZephDesk API 同 compose 部署（hbbs + hbbr 同容器双进程）
 > 与 RustDesk 官方（Purslane Tech Pte. Ltd.）**无任何隶属、合作或背书关系**；
 > "RustDesk" 仅作来源描述（描述性引用）。以下为上游原始 README。
 
